@@ -474,12 +474,322 @@ pub async fn merge_pr_local(
     Ok(())
 }
 
+// ===== GitHub Device Flow OAuth =====
+
+/// GitHub authentication status
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubAuthStatus {
+    pub authenticated: bool,
+    pub username: Option<String>,
+}
+
+/// GitHub device flow info containing the user code and verification URL
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubDeviceFlowInfo {
+    pub user_code: String,
+    pub verification_uri: String,
+}
+
+/// Check if the user is authenticated with GitHub in a container
+#[tauri::command]
+pub async fn check_github_auth(container_id: String) -> Result<GithubAuthStatus, String> {
+    use tracing::debug;
+
+    let client = get_docker_client().map_err(|e| e.to_string())?;
+
+    // Check if container is running
+    let is_running = client
+        .is_container_running(&container_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !is_running {
+        return Err("Container is not running".to_string());
+    }
+
+    debug!(container_id = %container_id, "Checking GitHub auth status");
+
+    // Run: gh auth status --hostname github.com
+    // This outputs to stderr with exit code 0 if authenticated, exit code 1 if not
+    let output = client
+        .exec_command(&container_id, vec!["gh", "auth", "status", "--hostname", "github.com"])
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let output_lower = output.to_lowercase();
+
+    // Check if authenticated - look for "Logged in to github.com" pattern
+    if output_lower.contains("logged in to github.com") {
+        // Try to extract username from output
+        // Format is typically: "Logged in to github.com account username (keyring)"
+        let username = output
+            .lines()
+            .find(|line| line.to_lowercase().contains("logged in to github.com"))
+            .and_then(|line| {
+                // Parse line like "✓ Logged in to github.com account username (keyring)"
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                // Find "account" and get the next word
+                parts.iter()
+                    .position(|&p| p == "account")
+                    .and_then(|pos| parts.get(pos + 1))
+                    .map(|s| s.to_string())
+            });
+
+        debug!(container_id = %container_id, username = ?username, "GitHub auth: authenticated");
+        Ok(GithubAuthStatus {
+            authenticated: true,
+            username,
+        })
+    } else {
+        debug!(container_id = %container_id, "GitHub auth: not authenticated");
+        Ok(GithubAuthStatus {
+            authenticated: false,
+            username: None,
+        })
+    }
+}
+
+/// Start GitHub device flow authentication in a container
+/// This runs `gh auth login --web` and captures the device code
+#[tauri::command]
+pub async fn start_github_device_auth(container_id: String) -> Result<GithubDeviceFlowInfo, String> {
+    use bollard::exec::CreateExecOptions;
+    use futures::StreamExt;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tracing::{debug, info};
+
+    let client = get_docker_client().map_err(|e| e.to_string())?;
+
+    // Check if container is running
+    let is_running = client
+        .is_container_running(&container_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !is_running {
+        return Err("Container is not running".to_string());
+    }
+
+    info!(container_id = %container_id, "Starting GitHub device flow authentication");
+
+    // Create exec with TTY to capture the device code output
+    // Use --web to force device flow, --skip-ssh-key to avoid SSH prompts
+    // Use --git-protocol https to avoid SSH config
+    let config = CreateExecOptions {
+        cmd: Some(vec!["gh", "auth", "login", "--web", "--skip-ssh-key", "--git-protocol", "https"]),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        tty: Some(true),
+        ..Default::default()
+    };
+
+    let docker = bollard::Docker::connect_with_local_defaults()
+        .map_err(|e| format!("Failed to connect to Docker: {}", e))?;
+
+    let exec = docker.create_exec(&container_id, config).await
+        .map_err(|e| format!("Failed to create exec: {}", e))?;
+
+    // Start the exec and read output with timeout
+    let result = match docker.start_exec(&exec.id, None).await {
+        Ok(bollard::exec::StartExecResults::Attached { mut output, .. }) => {
+            let mut full_output = String::new();
+            let mut user_code: Option<String> = None;
+            let mut verification_uri: Option<String> = None;
+
+            // Read output until we find the device code, with timeout
+            // gh auth login outputs the code fairly quickly
+            let read_future = async {
+                while let Some(msg) = output.next().await {
+                    match msg {
+                        Ok(bollard::container::LogOutput::StdOut { message }) |
+                        Ok(bollard::container::LogOutput::StdErr { message }) |
+                        Ok(bollard::container::LogOutput::Console { message }) => {
+                            let text = String::from_utf8_lossy(&message);
+                            full_output.push_str(&text);
+                            debug!(output = %text, "gh auth login output chunk");
+
+                            // Look for the one-time code pattern
+                            // Output format: "! First copy your one-time code: XXXX-XXXX"
+                            if user_code.is_none() {
+                                if let Some(code) = extract_device_code(&full_output) {
+                                    user_code = Some(code);
+                                }
+                            }
+
+                            // Look for verification URL
+                            // Output format: "Open https://github.com/login/device"
+                            if verification_uri.is_none() {
+                                if let Some(uri) = extract_verification_uri(&full_output) {
+                                    verification_uri = Some(uri);
+                                }
+                            }
+
+                            // If we have both, we can return
+                            if user_code.is_some() && verification_uri.is_some() {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (user_code, verification_uri, full_output)
+            };
+
+            // Timeout after 30 seconds (should be much faster normally)
+            match timeout(Duration::from_secs(30), read_future).await {
+                Ok((code, uri, output)) => (code, uri, output),
+                Err(_) => {
+                    return Err("Timeout waiting for device code".to_string());
+                }
+            }
+        }
+        Ok(bollard::exec::StartExecResults::Detached) => {
+            return Err("Exec started in detached mode".to_string());
+        }
+        Err(e) => {
+            return Err(format!("Failed to start exec: {}", e));
+        }
+    };
+
+    let (user_code, verification_uri, full_output) = result;
+
+    // Validate we got both code and URI
+    let user_code = user_code.ok_or_else(|| {
+        debug!(output = %full_output, "Failed to extract device code from output");
+        "Failed to extract device code from gh output".to_string()
+    })?;
+
+    let verification_uri = verification_uri.unwrap_or_else(|| "https://github.com/login/device".to_string());
+
+    info!(
+        container_id = %container_id,
+        user_code = %user_code,
+        verification_uri = %verification_uri,
+        "Device code obtained"
+    );
+
+    Ok(GithubDeviceFlowInfo {
+        user_code,
+        verification_uri,
+    })
+}
+
+/// Complete GitHub device flow authentication - polls until auth is complete
+#[tauri::command]
+pub async fn complete_github_device_auth(container_id: String) -> Result<bool, String> {
+    use std::time::Duration;
+    use tokio::time::sleep;
+    use tracing::{debug, info, warn};
+
+    let client = get_docker_client().map_err(|e| e.to_string())?;
+
+    // Check if container is running
+    let is_running = client
+        .is_container_running(&container_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !is_running {
+        return Err("Container is not running".to_string());
+    }
+
+    debug!(container_id = %container_id, "Polling for GitHub auth completion");
+
+    // Poll for up to 5 minutes (device codes expire after 15 minutes)
+    // Check every 3 seconds
+    let max_attempts = 100;  // 100 * 3 seconds = 5 minutes
+    let poll_interval = Duration::from_secs(3);
+
+    for attempt in 1..=max_attempts {
+        // Check auth status
+        let output = client
+            .exec_command(&container_id, vec!["gh", "auth", "status", "--hostname", "github.com"])
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let output_lower = output.to_lowercase();
+
+        if output_lower.contains("logged in to github.com") {
+            info!(container_id = %container_id, attempt = attempt, "GitHub authentication successful");
+
+            // Run gh auth setup-git to configure git credential helper
+            debug!(container_id = %container_id, "Setting up git credentials");
+            let setup_output = client
+                .exec_command(&container_id, vec!["gh", "auth", "setup-git"])
+                .await
+                .map_err(|e| e.to_string())?;
+
+            debug!(container_id = %container_id, output = %setup_output, "gh auth setup-git completed");
+
+            return Ok(true);
+        }
+
+        // Not yet authenticated, wait and try again
+        if attempt < max_attempts {
+            debug!(container_id = %container_id, attempt = attempt, "Not authenticated yet, polling...");
+            sleep(poll_interval).await;
+        }
+    }
+
+    warn!(container_id = %container_id, "GitHub device auth timed out after polling");
+    Ok(false)
+}
+
+/// Extract the device code from gh auth login output
+fn extract_device_code(output: &str) -> Option<String> {
+    // Look for pattern like "XXXX-XXXX" (4 chars, dash, 4 chars)
+    // The code appears after "one-time code:" or similar text
+
+    // First try to find it after "code:" text
+    let code_pattern = regex::Regex::new(r"code[:\s]+([A-Z0-9]{4}-[A-Z0-9]{4})").ok()?;
+    if let Some(captures) = code_pattern.captures(output) {
+        return captures.get(1).map(|m| m.as_str().to_string());
+    }
+
+    // Fallback: just look for the pattern anywhere
+    let pattern = regex::Regex::new(r"([A-Z0-9]{4}-[A-Z0-9]{4})").ok()?;
+    pattern.captures(output).and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+}
+
+/// Extract the verification URI from gh auth login output
+fn extract_verification_uri(output: &str) -> Option<String> {
+    // Look for "https://github.com/login/device" pattern
+    let pattern = regex::Regex::new(r"(https://github\.com/login/device)").ok()?;
+    pattern.captures(output).and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn test_url_format() {
         // Simple test to ensure URLs are valid
         let url = "https://github.com/user/repo/pull/123";
         assert!(url.starts_with("https://"));
+    }
+
+    #[test]
+    fn test_extract_device_code() {
+        let output = "! First copy your one-time code: ABCD-1234\nThen press Enter to open github.com in your browser...";
+        let code = extract_device_code(output);
+        assert_eq!(code, Some("ABCD-1234".to_string()));
+    }
+
+    #[test]
+    fn test_extract_device_code_no_prefix() {
+        let output = "Enter the code WXYZ-5678 at https://github.com/login/device";
+        let code = extract_device_code(output);
+        assert_eq!(code, Some("WXYZ-5678".to_string()));
+    }
+
+    #[test]
+    fn test_extract_verification_uri() {
+        let output = "Open https://github.com/login/device to continue";
+        let uri = extract_verification_uri(output);
+        assert_eq!(uri, Some("https://github.com/login/device".to_string()));
     }
 }

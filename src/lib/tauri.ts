@@ -251,6 +251,35 @@ export async function mergePrLocal(
   return invoke("merge_pr_local", { environmentId, method, deleteBranch });
 }
 
+// --- GitHub Device Flow Authentication ---
+
+/** GitHub authentication status */
+export interface GithubAuthStatus {
+  authenticated: boolean;
+  username: string | null;
+}
+
+/** GitHub device flow info containing the user code and verification URL */
+export interface GithubDeviceFlowInfo {
+  userCode: string;
+  verificationUri: string;
+}
+
+/** Check if the user is authenticated with GitHub in a container */
+export async function checkGithubAuth(containerId: string): Promise<GithubAuthStatus> {
+  return invoke<GithubAuthStatus>("check_github_auth", { containerId });
+}
+
+/** Start GitHub device flow authentication in a container */
+export async function startGithubDeviceAuth(containerId: string): Promise<GithubDeviceFlowInfo> {
+  return invoke<GithubDeviceFlowInfo>("start_github_device_auth", { containerId });
+}
+
+/** Complete GitHub device flow authentication - polls until auth is complete */
+export async function completeGithubDeviceAuth(containerId: string): Promise<boolean> {
+  return invoke<boolean>("complete_github_device_auth", { containerId });
+}
+
 // --- Docker Commands ---
 
 export async function checkDocker(): Promise<boolean> {

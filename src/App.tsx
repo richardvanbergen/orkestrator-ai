@@ -9,6 +9,7 @@ import { useUIStore, useEnvironmentStore, useConfigStore } from "@/stores";
 import { cn } from "@/lib/utils";
 import { Toaster } from "@/components/ui/sonner";
 import { ErrorDetailsDialog } from "@/components/errors";
+import { GitHubDeviceAuthDialog } from "@/components/github";
 import { checkDocker, checkClaudeCli, checkClaudeConfig, checkOpencodeCli, checkGithubCli, getAvailableAiCli, getConfig, syncAllEnvironmentsWithDocker } from "@/lib/tauri";
 import { usePrMonitorService } from "@/hooks/usePrMonitorService";
 import {
@@ -308,6 +309,7 @@ function App() {
         </AppShell>
         <Toaster />
         <ErrorDetailsDialog />
+        <GitHubDeviceAuthDialog />
 
         {/* Loading overlay while checking Docker */}
         {dockerAvailable === null && (

@@ -1,0 +1,1 @@
+export { GitHubDeviceAuthDialog } from "./GitHubDeviceAuthDialog";

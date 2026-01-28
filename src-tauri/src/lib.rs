@@ -200,6 +200,10 @@ pub fn run() {
             detect_pr_local,
             merge_pr,
             merge_pr_local,
+            // GitHub device auth commands
+            check_github_auth,
+            start_github_device_auth,
+            complete_github_device_auth,
             // Config commands
             get_config,
             save_config,
